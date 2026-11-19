@@ -14,6 +14,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from gas_server.core.security import (
+    SecurityValidationError,
+    is_safe_remote_url,
+    validate_workflow_plan_input,
+)
 from gas_server.core.service_registry import SERVICE_REGISTRY
 
 
@@ -221,10 +226,18 @@ class GasMcpBridge:
         args = dict(arguments or {})
 
         if name == "gas_execute_workflow_dag":
-            from gas_server.core.workflow_dag_executor import GasWorkflowDagExecutor
+            from gas_server.core.workflow_dag_executor import GasWorkflowDagExecutor, WorkflowDagError
 
-            executor = GasWorkflowDagExecutor(auto_heal_crs=bool(args.get("auto_heal_crs", True)))
-            dag_result = executor.execute({"steps": args.get("steps") or []})
+            steps = args.get("steps") or []
+            try:
+                validate_workflow_plan_input({"steps": steps})
+                executor = GasWorkflowDagExecutor(auto_heal_crs=bool(args.get("auto_heal_crs", True)))
+                dag_result = executor.execute({"steps": steps})
+            except (WorkflowDagError, SecurityValidationError, ValueError) as err:
+                return {
+                    "content": [{"type": "text", "text": json.dumps({"error": str(err)})}],
+                    "isError": True,
+                }
             return {
                 "content": [
                     {
@@ -248,6 +261,29 @@ class GasMcpBridge:
             }
 
         instructions = str(args.get("instructions") or "").strip()
+        if not instructions:
+            return {
+                "content": [{"type": "text", "text": json.dumps({"error": "Field 'instructions' is required."})}],
+                "isError": True,
+            }
+
+        # Check dataset URLs for SSRF
+        input_datasets = args.get("input_datasets")
+        if isinstance(input_datasets, list):
+            for ds in input_datasets:
+                if isinstance(ds, str) and (ds.startswith("http://") or ds.startswith("https://")):
+                    safe, reason = is_safe_remote_url(ds)
+                    if not safe:
+                        return {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps({"error": f"Unsafe remote input dataset URL: {reason}"}),
+                                }
+                            ],
+                            "isError": True,
+                        }
+
         request_body: dict[str, Any] = {
             "task": {
                 "instructions": instructions,

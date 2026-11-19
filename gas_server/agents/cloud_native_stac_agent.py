@@ -33,6 +33,7 @@ import requests
 from shapely.geometry import box, shape
 
 from gas_server.core.config import DATA_DIR, ensure_runtime_dirs
+from gas_server.core.crs_utils import validate_vector_crs_and_bbox
 from gas_server.core.file_naming import build_output_filename
 from gas_server.core.geo_agent import GeoAgent, ProgressCallback
 from gas_server.core.llm_client import build_llm_client, format_service_name
@@ -220,7 +221,7 @@ class CloudNativeStacAgent(GeoAgent):
         )
 
     def search_stac_catalog(self, plan: StacTaskPlan) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
-        """Query the STAC API or synthesize deterministic scene footprints if offline."""
+        """Query the remote STAC API. Returns an empty-result response or raises an explicit error on failure."""
         endpoint = (
             PLANETARY_COMPUTER_STAC_URL
             if plan.catalog_provider == "planetary_computer"
@@ -253,7 +254,10 @@ class CloudNativeStacAgent(GeoAgent):
             if isinstance(raw_features, list):
                 features = raw_features
         except Exception as exc:
-            source_mode = f"deterministic_synthetic_fallback ({exc})"
+            self._record_tool("search_stac_catalog_failed", endpoint=endpoint, error=str(exc))
+            raise RuntimeError(
+                f"STAC catalog query failed for collection '{plan.collection}' at '{endpoint}': {exc}"
+            ) from exc
 
         records: list[dict[str, Any]] = []
         geometries = []
@@ -289,35 +293,33 @@ class CloudNativeStacAgent(GeoAgent):
             geometries.append(geom)
 
         if not records:
-            minx, miny, maxx, maxy = plan.bbox
-            midx = (minx + maxx) / 2.0
-            midy = (miny + maxy) / 2.0
-            records = [
-                {
-                    "scene_id": f"{plan.collection}_tile_sw",
-                    "collection": plan.collection,
-                    "datetime": plan.datetime_range.split("/")[0],
-                    "cloud_cover": round(min(5.2, plan.max_cloud_cover), 2),
-                    "platform": plan.collection,
-                    "epsg": 32618,
-                    "asset_count": 12,
-                    "primary_asset_url": f"https://earth-search.aws.element84.com/v1/collections/{plan.collection}",
-                },
-                {
-                    "scene_id": f"{plan.collection}_tile_ne",
-                    "collection": plan.collection,
-                    "datetime": plan.datetime_range.split("/")[-1],
-                    "cloud_cover": round(min(11.8, plan.max_cloud_cover), 2),
-                    "platform": plan.collection,
-                    "epsg": 32618,
-                    "asset_count": 12,
-                    "primary_asset_url": f"https://earth-search.aws.element84.com/v1/collections/{plan.collection}",
-                },
-            ]
-            geometries = [
-                box(minx, miny, midx, midy),
-                box(midx, midy, maxx, maxy),
-            ]
+            # Query succeeded but returned no matching scenes. Return clean empty-result GeoDataFrame.
+            empty_gdf = gpd.GeoDataFrame(
+                columns=[
+                    "scene_id",
+                    "collection",
+                    "datetime",
+                    "cloud_cover",
+                    "platform",
+                    "epsg",
+                    "asset_count",
+                    "primary_asset_url",
+                    "geometry",
+                ],
+                geometry="geometry",
+                crs="EPSG:4326",
+            )
+            query_info = {
+                "endpoint": endpoint,
+                "collection": plan.collection,
+                "bbox": plan.bbox,
+                "datetime": plan.datetime_range,
+                "max_cloud_cover": plan.max_cloud_cover,
+                "source_mode": source_mode,
+                "scene_count": 0,
+                "status": "empty_result",
+            }
+            return empty_gdf, query_info
 
         gdf = gpd.GeoDataFrame(records, geometry=geometries, crs="EPSG:4326")
         query_info = {
@@ -328,6 +330,7 @@ class CloudNativeStacAgent(GeoAgent):
             "max_cloud_cover": plan.max_cloud_cover,
             "source_mode": source_mode,
             "scene_count": int(len(gdf)),
+            "status": "success",
         }
         return gdf, query_info
 
@@ -336,7 +339,7 @@ class CloudNativeStacAgent(GeoAgent):
         input_paths: list[str],
         plan: StacTaskPlan,
     ) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
-        """Read a GeoParquet, GeoJSON, or GeoPackage dataset and filter/summarize it."""
+        """Read a GeoParquet, GeoJSON, or GeoPackage dataset and filter/summarize it by bounding box."""
         path = Path(input_paths[0])
         self._record_tool("filter_input_dataset", input_path=str(path), bbox=plan.bbox)
 
@@ -345,34 +348,45 @@ class CloudNativeStacAgent(GeoAgent):
         else:
             gdf = gpd.read_file(path)
 
+        crs_info = validate_vector_crs_and_bbox(gdf)
+        if crs_info.get("crs_status") == "ambiguous":
+            raise ValueError(
+                f"Cannot filter dataset '{path.name}': {crs_info.get('crs_warning')}"
+            )
+
         if gdf.crs is None:
-            gdf = gdf.set_crs("EPSG:4326")
+            gdf = gdf.set_crs(crs_info.get("crs") or "EPSG:4326")
         elif gdf.crs.to_epsg() != 4326:
             gdf = gdf.to_crs("EPSG:4326")
+
+        initial_count = int(len(gdf))
+        bbox_poly = box(*plan.bbox)
+        filtered_gdf = gdf[gdf.geometry.intersects(bbox_poly)].copy()
 
         query_info = {
             "source_file": path.name,
             "collection": plan.collection,
-            "bbox": [float(x) for x in gdf.total_bounds] if not gdf.empty else plan.bbox,
+            "bbox": plan.bbox,
+            "initial_feature_count": initial_count,
+            "filtered_feature_count": int(len(filtered_gdf)),
+            "scene_count": int(len(filtered_gdf)),
             "datetime": plan.datetime_range,
             "max_cloud_cover": plan.max_cloud_cover,
             "source_mode": "input_dataset",
-            "scene_count": int(len(gdf)),
+            "bbox_filter_applied": True,
+            "crs_validation": crs_info,
+            "status": "success" if not filtered_gdf.empty else "empty_result",
         }
-        return gdf, query_info
+        return filtered_gdf, query_info
 
     def save_dataset(self, gdf: gpd.GeoDataFrame, query: str, output_format: str) -> str:
         """Persist the resulting GeoDataFrame in the requested cloud-native or vector format."""
         fmt = output_format.lower()
         self._record_tool("save_dataset", output_format=fmt, feature_count=int(len(gdf)))
 
-        if fmt == "parquet":
+        if fmt in {"parquet", "geoparquet"}:
             out_path = self._output_path(query, "parquet", "stac_catalog")
-            try:
-                gdf.to_parquet(out_path, index=False)
-            except ImportError:
-                # Fallback when pyarrow/fastparquet is not installed in the runtime
-                gdf.to_file(out_path, driver="GeoJSON")
+            gdf.to_parquet(out_path, index=False)
             return out_path
         if fmt == "gpkg":
             out_path = self._output_path(query, "gpkg", "stac_catalog")
@@ -381,7 +395,7 @@ class CloudNativeStacAgent(GeoAgent):
         if fmt == "csv":
             out_path = self._output_path(query, "csv", "stac_catalog")
             df = pd.DataFrame(gdf.drop(columns=["geometry"], errors="ignore"))
-            if "geometry" in gdf:
+            if "geometry" in gdf and not gdf.empty:
                 centroids = gdf.geometry.centroid
                 df["longitude"] = centroids.x
                 df["latitude"] = centroids.y
@@ -404,6 +418,21 @@ class CloudNativeStacAgent(GeoAgent):
                 gdf.plot(ax=ax, column=col, cmap="YlGnBu_r", alpha=0.55, edgecolor="#1d4ed8", linewidth=1.5, legend=True)
             else:
                 gdf.plot(ax=ax, color="#3b82f6", alpha=0.5, edgecolor="#1e3a8a", linewidth=1.5)
+        else:
+            minx, miny, maxx, maxy = plan.bbox
+            ax.set_xlim(minx - 0.05, maxx + 0.05)
+            ax.set_ylim(miny - 0.05, maxy + 0.05)
+            ax.text(
+                0.5,
+                0.5,
+                "No scenes found matching query criteria",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                color="#b91c1c",
+                fontsize=10,
+                fontweight="bold",
+            )
         ax.set_title(f"Cloud-Native STAC Footprints ({plan.collection})", fontsize=12, fontweight="bold")
         ax.set_xlabel("Longitude")
         ax.set_ylabel("Latitude")

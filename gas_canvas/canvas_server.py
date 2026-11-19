@@ -7,6 +7,13 @@ import requests
 from flask import Flask, Response, request, send_from_directory, jsonify
 from flask_cors import CORS
 
+from gas_server.core.security import (
+    SecurityValidationError,
+    validate_safe_remote_url,
+    verify_request_auth,
+    validate_workflow_plan_input,
+)
+
 app = Flask(__name__)
 CORS(app)
 
@@ -170,12 +177,17 @@ def run_task():
 def validate_workflow_dag():
     from gas_server.core.workflow_dag_executor import GasWorkflowDagExecutor, WorkflowDagError
 
-    body = request.get_json() or {}
+    auth_ok, auth_err = verify_request_auth(request.headers)
+    if not auth_ok:
+        return jsonify({"valid": False, "error": auth_err or "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
     plan = body.get("plan") if isinstance(body.get("plan"), dict) else body
     try:
+        validate_workflow_plan_input(plan)
         validation = GasWorkflowDagExecutor.build_and_validate_dag(plan)
         return jsonify(validation)
-    except WorkflowDagError as err:
+    except (WorkflowDagError, SecurityValidationError) as err:
         return jsonify({"valid": False, "error": str(err)}), 400
     except Exception as err:
         return jsonify({"valid": False, "error": "Failed to validate workflow DAG", "details": str(err)}), 500
@@ -185,10 +197,26 @@ def validate_workflow_dag():
 def execute_workflow_dag():
     from gas_server.core.workflow_dag_executor import GasWorkflowDagExecutor, WorkflowDagError
 
-    body = request.get_json() or {}
+    auth_ok, auth_err = verify_request_auth(request.headers)
+    if not auth_ok:
+        return jsonify({"status": "failed", "error": auth_err or "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
     plan = body.get("plan") if isinstance(body.get("plan"), dict) else body
     auto_heal_crs = bool(body.get("autoHealCrs", True))
-    server_url = str(body.get("serverUrl") or "").strip().rstrip("/")
+    raw_server_url = str(body.get("serverUrl") or "").strip().rstrip("/")
+
+    server_url = ""
+    if raw_server_url:
+        try:
+            server_url = validate_safe_remote_url(raw_server_url)
+        except SecurityValidationError as err:
+            return jsonify({"status": "failed", "error": str(err)}), 400
+
+    try:
+        validate_workflow_plan_input(plan)
+    except SecurityValidationError as err:
+        return jsonify({"status": "failed", "error": str(err)}), 400
 
     def _remote_or_local_runner(step_req):
         if not server_url:
@@ -211,7 +239,7 @@ def execute_workflow_dag():
     try:
         result = executor.execute(plan)
         return jsonify(result)
-    except WorkflowDagError as err:
+    except (WorkflowDagError, SecurityValidationError) as err:
         return jsonify({"status": "failed", "error": str(err)}), 400
     except Exception as err:
         return jsonify({"status": "failed", "error": "Workflow DAG execution failed", "details": str(err)}), 500
@@ -221,9 +249,14 @@ def parse_gpkg():
     gpkg_url = request.args.get("url")
     if not gpkg_url:
         return jsonify({"error": "url is required"}), 400
-        
+
     try:
-        resp = requests.get(gpkg_url, timeout=60)
+        validated_url = validate_safe_remote_url(gpkg_url)
+    except SecurityValidationError as err:
+        return jsonify({"error": "Unsafe remote URL", "details": str(err)}), 400
+
+    try:
+        resp = requests.get(validated_url, timeout=60)
         resp.raise_for_status()
     except Exception as e:
         return jsonify({"error": "Failed to fetch GPKG file", "details": str(e)}), 500

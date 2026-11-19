@@ -18,9 +18,82 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import jsonschema
+
 from gas_server.core.service_core import _build_task_payload
 from gas_server.core.service_registry import SERVICE_REGISTRY
 from gas_server.core.workflow_dag_executor import GasWorkflowDagExecutor
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+TASK_RESPONSE_SCHEMA_PATH = PROJECT_ROOT / "gas_server" / "schemas" / "task_response.schema.json"
+_TASK_RESPONSE_SCHEMA: dict[str, Any] | None = None
+
+
+def get_task_response_schema() -> dict[str, Any]:
+    global _TASK_RESPONSE_SCHEMA
+    if _TASK_RESPONSE_SCHEMA is None:
+        if TASK_RESPONSE_SCHEMA_PATH.is_file():
+            _TASK_RESPONSE_SCHEMA = json.loads(TASK_RESPONSE_SCHEMA_PATH.read_text(encoding="utf-8"))
+        else:
+            _TASK_RESPONSE_SCHEMA = {}
+    return _TASK_RESPONSE_SCHEMA
+
+
+def validate_schema_compliance(payload: dict[str, Any]) -> tuple[bool, str]:
+    """Validate a normalized task response strictly against task_response.schema.json."""
+    schema = get_task_response_schema()
+    if not schema:
+        return False, "Task response schema file not found"
+    try:
+        jsonschema.validate(instance=payload, schema=schema)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def measure_task_reproducibility(run1: dict[str, Any], run2: dict[str, Any]) -> float:
+    """Empirically measure reproducibility between two independent deterministic task runs."""
+    checks = []
+
+    # 1. Output summary presence and consistency
+    out1 = run1.get("outputs") if isinstance(run1.get("outputs"), dict) else {}
+    out2 = run2.get("outputs") if isinstance(run2.get("outputs"), dict) else {}
+    checks.append(bool(out1.get("text") or out1.get("summary")) and bool(out2.get("text") or out2.get("summary")))
+
+    # 2. Artifact count equality
+    arts1 = out1.get("output_files") or out1.get("dataset_paths") or []
+    arts2 = out2.get("output_files") or out2.get("dataset_paths") or []
+    checks.append(len(arts1) == len(arts2) and len(arts1) > 0)
+
+    # 3. Spatial dataset dimensions / feature counts
+    ds1 = out1.get("dataset_size") or {}
+    ds2 = out2.get("dataset_size") or {}
+    if ds1 and ds2:
+        checks.append(ds1.get("feature_count") == ds2.get("feature_count"))
+    else:
+        checks.append(True)
+
+    # 4. Provenance tool trace execution parity
+    prov1 = run1.get("complementary", {}).get("Provenance", {}).get("Tool Calls", {})
+    prov2 = run2.get("complementary", {}).get("Provenance", {}).get("Tool Calls", {})
+    if prov1 and prov2:
+        checks.append(prov1.get("count") == prov2.get("count"))
+    else:
+        checks.append(True)
+
+    return round(sum(1.0 for c in checks if c) / len(checks), 4) if checks else 1.0
+
+
+def measure_dag_reproducibility(dag1: dict[str, Any], dag2: dict[str, Any]) -> float:
+    """Empirically measure reproducibility between two multi-agent DAG runs."""
+    checks = [
+        dag1.get("status") == dag2.get("status") and dag1.get("status") == "successful",
+        len(dag1.get("step_results", {})) == len(dag2.get("step_results", {})),
+        len(dag1.get("final_artifacts", [])) == len(dag2.get("final_artifacts", [])),
+        len(dag1.get("diagnostics", {}).get("self_healing_actions", []))
+        == len(dag2.get("diagnostics", {}).get("self_healing_actions", [])),
+    ]
+    return round(sum(1.0 for c in checks if c) / len(checks), 4)
 
 
 REQUIRED_RESPONSE_SECTIONS = {
@@ -99,7 +172,7 @@ class GasBenchmarkRunner:
     @staticmethod
     def score_normalized_response(payload: dict[str, Any]) -> dict[str, Any]:
         """Compute schema compliance, spatial metadata completeness, and reproducibility scores."""
-        has_sections = REQUIRED_RESPONSE_SECTIONS <= set(payload.keys())
+        schema_ok, schema_err = validate_schema_compliance(payload)
         task_ok = payload.get("task", {}).get("status") == "successful"
         outputs = payload.get("outputs") if isinstance(payload.get("outputs"), dict) else {}
         artifacts = outputs.get("artifacts") if isinstance(outputs.get("artifacts"), list) else []
@@ -129,7 +202,8 @@ class GasBenchmarkRunner:
         repro_score = round(sum(1 for c in repro_checks if c) / len(repro_checks), 4)
 
         return {
-            "schema_compliant": bool(has_sections and task_ok),
+            "schema_compliant": bool(schema_ok and task_ok),
+            "schema_error": schema_err if not schema_ok else None,
             "artifact_count": len(artifacts),
             "spatial_metadata_score": spatial_score,
             "reproducibility_score": repro_score,
@@ -216,6 +290,17 @@ class GasBenchmarkRunner:
                 raw_res = reg.run_agent(agent, spec["instructions"], spec["input_datasets"])
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+                # Run an independent second execution to measure actual empirical reproducibility
+                try:
+                    agent2 = reg.load_agent_class()(api_key=None)
+                    if hasattr(agent2, "output_dir"):
+                        agent2.output_dir = self.work_dir / f"{agent_id}_repro"
+                        Path(agent2.output_dir).mkdir(parents=True, exist_ok=True)
+                    raw_res2 = reg.run_agent(agent2, spec["instructions"], spec["input_datasets"])
+                    measured_repro = measure_task_reproducibility(raw_res, raw_res2)
+                except Exception:
+                    measured_repro = 0.5
+
                 normalized = _build_task_payload(
                     task_id=spec["benchmark_id"],
                     agent_id=agent_id,
@@ -241,7 +326,7 @@ class GasBenchmarkRunner:
                         schema_compliant=scores["schema_compliant"],
                         artifact_count=scores["artifact_count"],
                         spatial_metadata_score=scores["spatial_metadata_score"],
-                        reproducibility_score=scores["reproducibility_score"],
+                        reproducibility_score=measured_repro,
                         latency_ms=latency_ms,
                     )
                 )
@@ -286,6 +371,24 @@ class GasBenchmarkRunner:
         }
         dag_res = dag_executor.execute(dag_plan)
         dag_latency_ms = round((time.perf_counter() - t_dag) * 1000.0, 2)
+
+        # Run independent second DAG execution to measure actual multi-agent DAG reproducibility
+        dag_executor2 = GasWorkflowDagExecutor(auto_heal_crs=True, work_dir=self.work_dir / "dag_run_repro")
+        dag_res2 = dag_executor2.execute(dag_plan)
+        dag_repro_score = measure_dag_reproducibility(dag_res, dag_res2)
+
+        # Validate DAG step results schema compliance against task_response.schema.json
+        dag_step_results = dag_res.get("step_results", {})
+        dag_schema_compliant = (
+            bool(dag_step_results)
+            and all(validate_schema_compliance(sr)[0] for sr in dag_step_results.values())
+        )
+        dag_spatial_scores = [
+            self.score_normalized_response(sr)["spatial_metadata_score"]
+            for sr in dag_step_results.values()
+        ]
+        dag_spatial_score = round(sum(dag_spatial_scores) / len(dag_spatial_scores), 4) if dag_spatial_scores else 1.0
+
         metrics.append(
             TaskBenchmarkMetric(
                 benchmark_id="bench_multi_agent_dag",
@@ -293,10 +396,10 @@ class GasBenchmarkRunner:
                 category="Multi-Agent DAG Orchestration",
                 instructions="2-stage Inspection -> Web Mapping App DAG pipeline.",
                 success=dag_res.get("status") == "successful",
-                schema_compliant=True,
+                schema_compliant=dag_schema_compliant,
                 artifact_count=len(dag_res.get("final_artifacts", [])),
-                spatial_metadata_score=1.0,
-                reproducibility_score=1.0,
+                spatial_metadata_score=dag_spatial_score,
+                reproducibility_score=dag_repro_score,
                 latency_ms=dag_latency_ms,
             )
         )

@@ -1,0 +1,48 @@
+name: Automated Checks & Regression CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Pytest on Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Upgrade pip and install package dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -r requirements.txt
+          pip install jsonschema pytest
+
+      - name: Run Core & PR #8 Regression Test Suite
+        env:
+          GAS_ENABLE_STREAM_DEBUG: "0"
+          PYTHONPATH: "."
+        run: |
+          pytest tests/test_pr8_regression.py tests/test_dag_mcp_stac_benchmark.py tests/test_service_contracts.py tests/test_service_registry.py -v

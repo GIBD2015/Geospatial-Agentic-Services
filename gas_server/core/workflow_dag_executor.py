@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import logging
 import re
 import tempfile
 import time
@@ -21,6 +22,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 import networkx as nx
+
+from gas_server.core.crs_utils import validate_vector_crs_and_bbox
+from gas_server.core.security import validate_workflow_plan_input
 
 
 METRIC_INSTRUCTION_PATTERN = re.compile(
@@ -54,53 +58,8 @@ def _infer_optimal_utm_epsg(lon: float, lat: float) -> int:
 
 
 def inspect_geojson_crs_and_bbox(file_path: str | Path) -> dict[str, Any]:
-    """Inspect a local GeoJSON or vector file to determine its CRS and bounding box."""
-    path = Path(file_path)
-    info: dict[str, Any] = {
-        "path": str(path),
-        "crs": "EPSG:4326",
-        "is_geographic": True,
-        "bbox": None,
-        "feature_count": 0,
-    }
-    if not path.exists():
-        return info
-
-    try:
-        import geopandas as gpd
-
-        gdf = gpd.read_file(path)
-        info["feature_count"] = int(len(gdf))
-        if gdf.crs is not None:
-            epsg = gdf.crs.to_epsg()
-            info["crs"] = f"EPSG:{epsg}" if epsg else str(gdf.crs)
-            info["is_geographic"] = bool(gdf.crs.is_geographic)
-        if not gdf.empty and gdf.total_bounds is not None:
-            bounds = [float(x) for x in gdf.total_bounds]
-            if len(bounds) == 4:
-                info["bbox"] = bounds
-        return info
-    except Exception:
-        pass
-
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        features = raw.get("features") if isinstance(raw, dict) else []
-        if isinstance(features, list):
-            info["feature_count"] = len(features)
-        crs_obj = raw.get("crs") if isinstance(raw, dict) else None
-        if isinstance(crs_obj, dict):
-            crs_name = str(crs_obj.get("properties", {}).get("name", ""))
-            if "EPSG" in crs_name.upper():
-                match = re.search(r"(\d{4,5})", crs_name)
-                if match:
-                    code = int(match.group(1))
-                    info["crs"] = f"EPSG:{code}"
-                    info["is_geographic"] = code in {4326, 4269, 4267}
-    except Exception:
-        pass
-
-    return info
+    """Inspect a local GeoJSON or vector file to determine its CRS, bounding box, and validity."""
+    return validate_vector_crs_and_bbox(file_path)
 
 
 def auto_reproject_vector_dataset(
@@ -108,14 +67,26 @@ def auto_reproject_vector_dataset(
     target_epsg: int | None = None,
     output_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Deterministically reproject a geographic vector dataset to a metric CRS (UTM or EPSG:5070)."""
+    """Deterministically reproject a geographic vector dataset to a metric CRS (UTM or EPSG:5070).
+
+    Validates that the source dataset is unambiguously geographic (or inferred geographic from
+    valid degree bounds). If the CRS is ambiguous or coordinates exceed degree limits without
+    a CRS, a ValueError is raised.
+    """
     import geopandas as gpd
 
     src_path = Path(input_path)
+    crs_info = inspect_geojson_crs_and_bbox(src_path)
+    if crs_info.get("crs_status") == "ambiguous" or not crs_info.get("is_geographic"):
+        raise ValueError(
+            f"Cannot auto-reproject vector dataset '{src_path.name}': "
+            f"{crs_info.get('crs_warning') or 'Missing, ambiguous, or non-geographic CRS information.'}"
+        )
+
     gdf = gpd.read_file(src_path)
-    source_crs = f"EPSG:{gdf.crs.to_epsg()}" if (gdf.crs and gdf.crs.to_epsg()) else str(gdf.crs or "EPSG:4326")
+    source_crs = crs_info.get("crs") or "EPSG:4326"
     if gdf.crs is None:
-        gdf = gdf.set_crs("EPSG:4326")
+        gdf = gdf.set_crs(source_crs)
 
     if target_epsg is None:
         bounds = gdf.total_bounds if not gdf.empty else [-77.0, 40.0, -76.0, 41.0]
@@ -138,7 +109,35 @@ def auto_reproject_vector_dataset(
         "source_crs": source_crs,
         "target_crs": f"EPSG:{target_epsg}",
         "feature_count": int(len(reprojected)),
+        "crs_validation": crs_info,
     }
+
+
+def is_step_result_failed(payload: dict[str, Any]) -> tuple[bool, str]:
+    """Inspect a step execution response payload to detect failures or errors."""
+    if not isinstance(payload, dict):
+        return True, "Invalid response payload (not a dictionary)"
+
+    if payload.get("status") in {"failed", "error", "rejected", "TASK_STATE_FAILED"}:
+        return True, str(payload.get("error") or payload.get("error_message") or f"Step status: {payload.get('status')}")
+
+    if payload.get("state") in {"TASK_STATE_FAILED", "FAILED", "TASK_STATE_REJECTED"}:
+        return True, str(payload.get("error_message") or payload.get("error") or f"Step state: {payload.get('state')}")
+
+    if payload.get("error"):
+        return True, str(payload["error"])
+
+    if payload.get("error_message"):
+        return True, str(payload["error_message"])
+
+    task_obj = payload.get("task")
+    if isinstance(task_obj, dict):
+        if task_obj.get("status") in {"failed", "rejected", "error"}:
+            return True, str(task_obj.get("error") or task_obj.get("error_message") or f"Task status: {task_obj.get('status')}")
+        if task_obj.get("state") in {"TASK_STATE_FAILED", "FAILED"}:
+            return True, str(task_obj.get("error_message") or "Task state: failed")
+
+    return False, ""
 
 
 class GasWorkflowDagExecutor:
@@ -159,13 +158,14 @@ class GasWorkflowDagExecutor:
     @staticmethod
     def normalize_workflow_plan(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
         """Normalize a workflow plan from either `steps` or Canvas `nodes` + `edges` format."""
-        if not isinstance(plan, dict):
-            raise WorkflowDagError("Workflow plan must be a JSON object.")
+        from gas_server.core.security import SecurityValidationError
+
+        try:
+            validate_workflow_plan_input(plan)
+        except SecurityValidationError as err:
+            raise WorkflowDagError(str(err)) from err
 
         raw_steps = plan.get("steps") or plan.get("nodes") or []
-        if not isinstance(raw_steps, list) or not raw_steps:
-            raise WorkflowDagError("Workflow plan must contain a non-empty 'steps' or 'nodes' list.")
-
         steps: list[dict[str, Any]] = []
         edges: list[tuple[str, str]] = []
         seen_ids: set[str] = set()
@@ -298,6 +298,8 @@ class GasWorkflowDagExecutor:
             return False
 
         info = inspect_geojson_crs_and_bbox(dataset_path)
+        if info.get("crs_status") == "ambiguous":
+            return False
         return bool(info.get("is_geographic", False))
 
     def _extract_step_artifact_paths(self, step_id: str, response_payload: dict[str, Any]) -> list[str]:
@@ -409,6 +411,8 @@ class GasWorkflowDagExecutor:
         step_results: dict[str, dict[str, Any]] = {}
         step_artifacts: dict[str, list[str]] = {}
         self_healing_actions: list[dict[str, Any]] = []
+        failed_steps: set[str] = set()
+        skipped_steps: set[str] = set()
 
         if progress_callback:
             progress_callback(
@@ -422,6 +426,37 @@ class GasWorkflowDagExecutor:
         for wave_index, wave in enumerate(validation["execution_waves"], start=1):
             for step_id in wave:
                 step = steps_by_id[step_id]
+
+                # Check if any upstream dependencies failed or were skipped
+                failing_dep = next(
+                    (dep for dep in step["depends_on"] if dep in failed_steps or dep in skipped_steps),
+                    None,
+                )
+                if failing_dep is not None:
+                    skip_reason = f"Upstream dependency '{failing_dep}' failed or was skipped."
+                    step_results[step_id] = {
+                        "step_id": step_id,
+                        "agent_id": step["agent_id"],
+                        "status": "skipped",
+                        "state": "TASK_STATE_SKIPPED",
+                        "error": skip_reason,
+                        "error_message": f"Execution of step '{step_id}' was skipped because upstream dependency '{failing_dep}' failed.",
+                    }
+                    step_artifacts[step_id] = []
+                    skipped_steps.add(step_id)
+                    if progress_callback:
+                        progress_callback(
+                            {
+                                "event": "step_skipped",
+                                "wave": wave_index,
+                                "step_id": step_id,
+                                "agent_id": step["agent_id"],
+                                "reason": skip_reason,
+                                "upstream_failure": failing_dep,
+                            }
+                        )
+                    continue
+
                 resolved_inputs = list(step.get("input_datasets") or [])
 
                 # Automatically inherit artifacts from upstream dependencies
@@ -452,21 +487,25 @@ class GasWorkflowDagExecutor:
                         and Path(dataset_item).exists()
                         and self._should_auto_heal_crs(step, dataset_item)
                     ):
-                        heal_info = auto_reproject_vector_dataset(
-                            dataset_item,
-                            output_dir=self.work_dir,
-                        )
-                        healed_inputs.append(heal_info["reprojected_path"])
-                        action_record = {
-                            "step_id": step_id,
-                            "agent_id": step["agent_id"],
-                            "action": "auto_crs_reprojection",
-                            "reason": "Downstream instructions requested metric distance/area on geographic CRS input.",
-                            **heal_info,
-                        }
-                        self_healing_actions.append(action_record)
-                        if progress_callback:
-                            progress_callback({"event": "self_healing_applied", **action_record})
+                        try:
+                            heal_info = auto_reproject_vector_dataset(
+                                dataset_item,
+                                output_dir=self.work_dir,
+                            )
+                            healed_inputs.append(heal_info["reprojected_path"])
+                            action_record = {
+                                "step_id": step_id,
+                                "agent_id": step["agent_id"],
+                                "action": "auto_crs_reprojection",
+                                "reason": "Downstream instructions requested metric distance/area on geographic CRS input.",
+                                **heal_info,
+                            }
+                            self_healing_actions.append(action_record)
+                            if progress_callback:
+                                progress_callback({"event": "self_healing_applied", **action_record})
+                        except Exception as heal_err:
+                            logging.warning("Self-healing CRS reprojection skipped for %s: %s", dataset_item, heal_err)
+                            healed_inputs.append(dataset_item)
                     else:
                         healed_inputs.append(dataset_item)
 
@@ -482,38 +521,78 @@ class GasWorkflowDagExecutor:
                         }
                     )
 
-                result_payload = runner(step)
-                step_results[step_id] = result_payload
-                extracted_paths = self._extract_step_artifact_paths(step_id, result_payload)
-                step_artifacts[step_id] = extracted_paths
+                try:
+                    result_payload = runner(step)
+                except Exception as exc:
+                    result_payload = {
+                        "step_id": step_id,
+                        "agent_id": step["agent_id"],
+                        "status": "failed",
+                        "state": "TASK_STATE_FAILED",
+                        "error": str(exc),
+                        "error_message": f"Execution error in agent '{step['agent_id']}': {exc}",
+                    }
 
-                if progress_callback:
-                    progress_callback(
-                        {
-                            "event": "step_completed",
-                            "wave": wave_index,
-                            "step_id": step_id,
-                            "agent_id": step["agent_id"],
-                            "artifacts": extracted_paths,
-                        }
-                    )
+                is_failed, fail_msg = is_step_result_failed(result_payload)
+                if is_failed:
+                    failed_steps.add(step_id)
+                    step_results[step_id] = result_payload
+                    step_artifacts[step_id] = []
+                    if progress_callback:
+                        progress_callback(
+                            {
+                                "event": "step_failed",
+                                "wave": wave_index,
+                                "step_id": step_id,
+                                "agent_id": step["agent_id"],
+                                "error": fail_msg,
+                            }
+                        )
+                else:
+                    step_results[step_id] = result_payload
+                    extracted_paths = self._extract_step_artifact_paths(step_id, result_payload)
+                    step_artifacts[step_id] = extracted_paths
+
+                    if progress_callback:
+                        progress_callback(
+                            {
+                                "event": "step_completed",
+                                "wave": wave_index,
+                                "step_id": step_id,
+                                "agent_id": step["agent_id"],
+                                "artifacts": extracted_paths,
+                            }
+                        )
 
         terminal_step_id = validation["topological_order"][-1]
         duration = round(time.time() - start_time, 4)
+        has_failures = bool(failed_steps or skipped_steps)
 
         summary_payload = {
-            "status": "successful",
+            "status": "failed" if has_failures else "successful",
             "dag_validation": validation,
             "duration_seconds": duration,
             "step_results": step_results,
             "step_artifacts": step_artifacts,
-            "final_artifacts": step_artifacts.get(terminal_step_id, []),
+            "failed_steps": sorted(list(failed_steps)),
+            "skipped_steps": sorted(list(skipped_steps)),
+            "final_artifacts": step_artifacts.get(terminal_step_id, []) if not has_failures else [],
             "diagnostics": {
                 "self_healing_enabled": self.auto_heal_crs,
                 "self_healing_count": len(self_healing_actions),
                 "self_healing_actions": self_healing_actions,
+                "failed_step_count": len(failed_steps),
+                "skipped_step_count": len(skipped_steps),
             },
         }
         if progress_callback:
-            progress_callback({"event": "dag_completed", "status": "successful", "duration_seconds": duration})
+            progress_callback(
+                {
+                    "event": "dag_completed",
+                    "status": summary_payload["status"],
+                    "duration_seconds": duration,
+                    "failed_step_count": len(failed_steps),
+                    "skipped_step_count": len(skipped_steps),
+                }
+            )
         return summary_payload
