@@ -46,4 +46,5 @@ openpyxl>=3.1
 pyarrow>=14.0
 
 # Test tooling
+jsonschema>=4.20
 pytest>=8.0,<9.0
